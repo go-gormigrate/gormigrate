@@ -135,6 +135,96 @@ func TestMigration(t *testing.T) {
 	})
 }
 
+func TestListMigrations(t *testing.T) {
+	dialects.forEachDB(t, func(db *gorm.DB) {
+		// Keep the IDs out of lexical order and leave a gap in the history.
+		noop := func(*gorm.DB) error { return nil }
+		steps := []*gormigrate.Migration{
+			{ID: "z", Migrate: noop, Rollback: noop},
+			{ID: "a", Migrate: noop, Rollback: noop},
+			{ID: "b", Migrate: noop, Rollback: noop},
+		}
+		opts := &gormigrate.Options{TableName: "migration_history", IDColumnName: "version", UseTransaction: true}
+		require.NoError(t, db.Migrator().DropTable(opts.TableName))
+		defer func() { assert.NoError(t, db.Migrator().DropTable(opts.TableName)) }()
+
+		m := gormigrate.New(db, opts, steps)
+		status, err := m.ListMigrations()
+		require.Error(t, err)
+		assert.Nil(t, status)
+		assert.False(t, db.Migrator().HasTable(opts.TableName))
+
+		require.NoError(t, gormigrate.New(db, opts, []*gormigrate.Migration{steps[0], steps[2]}).Migrate())
+		want := []gormigrate.MigrationStatus{
+			{ID: "z", Applied: true},
+			{ID: "a", Applied: false},
+			{ID: "b", Applied: true},
+		}
+		status, err = m.ListMigrations()
+		require.NoError(t, err)
+		assert.Equal(t, want, status)
+		assert.Equal(t, int64(2), tableCount(t, db, opts.TableName))
+
+		require.NoError(t, m.RollbackLast())
+		want[2].Applied = false
+		status, err = m.ListMigrations()
+		require.NoError(t, err)
+		assert.Equal(t, want, status)
+
+		require.NoError(t, m.RollbackLast())
+		want[0].Applied = false
+		status, err = m.ListMigrations()
+		require.NoError(t, err)
+		assert.Equal(t, want, status)
+	})
+}
+
+func TestListMigrationsWithInitSchema(t *testing.T) {
+	dialects.forEachDB(t, func(db *gorm.DB) {
+		opts := &gormigrate.Options{ValidateUnknownMigrations: true}
+		m := gormigrate.New(db, opts, migrations)
+		m.InitSchema(func(tx *gorm.DB) error { return nil })
+		require.NoError(t, m.Migrate())
+
+		// The internal schema marker is neither a migration nor an unknown ID.
+		status, err := m.ListMigrations()
+		require.NoError(t, err)
+		assert.Equal(t, []gormigrate.MigrationStatus{
+			{ID: migrations[0].ID, Applied: true},
+			{ID: migrations[1].ID, Applied: true},
+		}, status)
+
+		subset := gormigrate.New(db, opts, migrations[:1])
+		status, err = subset.ListMigrations()
+		require.ErrorIs(t, err, gormigrate.ErrUnknownPastMigration)
+		assert.Nil(t, status)
+
+		opts.ValidateUnknownMigrations = false
+		status, err = subset.ListMigrations()
+		require.NoError(t, err)
+		assert.Equal(t, []gormigrate.MigrationStatus{{ID: migrations[0].ID, Applied: true}}, status)
+	})
+}
+
+func TestListMigrationsRejectsInvalidIDs(t *testing.T) {
+	dialects.forEachDB(t, func(db *gorm.DB) {
+		for _, tt := range []struct {
+			steps []*gormigrate.Migration
+			err   error
+		}{
+			{nil, gormigrate.ErrNoMigrationDefined},
+			{[]*gormigrate.Migration{{}}, gormigrate.ErrMissingID},
+			{[]*gormigrate.Migration{{ID: "SCHEMA_INIT"}}, &gormigrate.ReservedIDError{ID: "SCHEMA_INIT"}},
+			{[]*gormigrate.Migration{{ID: "a"}, {ID: "a"}}, &gormigrate.DuplicatedIDError{ID: "a"}},
+		} {
+			status, err := gormigrate.New(db, nil, tt.steps).ListMigrations()
+			assert.Equal(t, tt.err, err)
+			assert.Nil(t, status)
+		}
+		assert.False(t, db.Migrator().HasTable("migrations"))
+	})
+}
+
 func TestMigrateTo(t *testing.T) {
 	dialects.forEachDB(t, func(db *gorm.DB) {
 		m := gormigrate.New(db, gormigrate.DefaultOptions, extendedMigrations)

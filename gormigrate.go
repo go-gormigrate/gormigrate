@@ -49,6 +49,12 @@ type Migration struct {
 	Rollback RollbackFunc
 }
 
+// MigrationStatus reports whether a configured migration ID is recorded in the database.
+type MigrationStatus struct {
+	ID      string
+	Applied bool
+}
+
 // Gormigrate represents a collection of all migrations of a database schema.
 type Gormigrate struct {
 	db         *gorm.DB
@@ -137,6 +143,32 @@ func (g *Gormigrate) InitSchema(initSchema InitSchemaFunc) {
 	g.initSchema = initSchema
 }
 
+// ListMigrations returns the configured migrations in declaration order.
+// It reads the migration table without creating it or running any callbacks.
+// If the table is missing or cannot be read, ListMigrations returns an error.
+func (g *Gormigrate) ListMigrations() ([]MigrationStatus, error) {
+	if err := g.checkMigrations(); err != nil {
+		return nil, err
+	}
+
+	statuses := make([]MigrationStatus, len(g.migrations))
+	for i, migration := range g.migrations {
+		if migration.ID == "" {
+			return nil, ErrMissingID
+		}
+		statuses[i].ID = migration.ID
+	}
+
+	applied, err := g.migrationState(g.db)
+	if err != nil {
+		return nil, err
+	}
+	for i := range statuses {
+		statuses[i].Applied = applied[statuses[i].ID]
+	}
+	return statuses, nil
+}
+
 // Migrate executes all migrations that did not run yet.
 func (g *Gormigrate) Migrate() error {
 	if !g.hasMigrations() {
@@ -157,7 +189,7 @@ func (g *Gormigrate) MigrateTo(migrationID string) error {
 	return g.migrate(migrationID)
 }
 
-func (g *Gormigrate) migrate(migrationID string) error {
+func (g *Gormigrate) checkMigrations() error {
 	if !g.hasMigrations() {
 		return ErrNoMigrationDefined
 	}
@@ -166,7 +198,11 @@ func (g *Gormigrate) migrate(migrationID string) error {
 		return err
 	}
 
-	if err := g.checkDuplicatedID(); err != nil {
+	return g.checkDuplicatedID()
+}
+
+func (g *Gormigrate) migrate(migrationID string) error {
+	if err := g.checkMigrations(); err != nil {
 		return err
 	}
 
@@ -178,12 +214,8 @@ func (g *Gormigrate) migrate(migrationID string) error {
 	}
 
 	if g.options.ValidateUnknownMigrations {
-		unknownMigrations, err := g.unknownMigrationsHaveHappened()
-		if err != nil {
+		if _, err := g.migrationState(g.tx); err != nil {
 			return err
-		}
-		if unknownMigrations {
-			return ErrUnknownPastMigration
 		}
 	}
 
@@ -435,34 +467,41 @@ func (g *Gormigrate) canInitializeSchema() (bool, error) {
 	return count == 0, err
 }
 
-func (g *Gormigrate) unknownMigrationsHaveHappened() (bool, error) {
-	rows, err := g.tx.Table(g.options.TableName).Select(g.options.IDColumnName).Rows()
+// Read the history once, even when the configured list contains gaps.
+func (g *Gormigrate) migrationState(db *gorm.DB) (map[string]bool, error) {
+	rows, err := db.Table(g.options.TableName).Select(g.options.IDColumnName).Rows()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer func() {
 		if err := rows.Close(); err != nil {
-			g.tx.Logger.Error(context.TODO(), err.Error())
+			db.Logger.Error(context.TODO(), err.Error())
 		}
 	}()
 
-	validIDSet := make(map[string]struct{}, len(g.migrations)+1)
-	validIDSet[initSchemaMigrationID] = struct{}{}
+	applied := make(map[string]bool, len(g.migrations))
 	for _, migration := range g.migrations {
-		validIDSet[migration.ID] = struct{}{}
+		applied[migration.ID] = false
 	}
 
 	for rows.Next() {
 		var pastMigrationID string
 		if err := rows.Scan(&pastMigrationID); err != nil {
-			return false, err
+			return nil, err
 		}
-		if _, ok := validIDSet[pastMigrationID]; !ok {
-			return true, nil
+		if pastMigrationID == initSchemaMigrationID {
+			continue
 		}
+		if _, ok := applied[pastMigrationID]; !ok {
+			if g.options.ValidateUnknownMigrations {
+				return nil, ErrUnknownPastMigration
+			}
+			continue
+		}
+		applied[pastMigrationID] = true
 	}
 
-	return false, nil
+	return applied, rows.Err()
 }
 
 func (g *Gormigrate) insertMigration(id string) error {

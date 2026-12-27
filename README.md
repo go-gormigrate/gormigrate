@@ -123,6 +123,29 @@ func main() {
 }
 ```
 
+## Listing migrations
+
+Use `ListMigrations` to inspect an existing database before migrating it.
+It reads the migration table once and reports each configured ID in the order
+you passed to `New`. It does not run migration functions or create any tables.
+
+```go
+statuses, err := m.ListMigrations()
+if err != nil {
+	log.Fatal(err)
+}
+for _, status := range statuses {
+	if !status.Applied {
+		log.Printf("Pending migration %s", status.ID)
+	}
+}
+```
+
+`Applied` means the exact ID is recorded, including IDs marked by `InitSchema`.
+The internal schema marker is omitted. Unknown IDs are ignored unless
+`ValidateUnknownMigrations` is enabled. If the migration table is missing or
+unreadable, the method returns an error.
+
 ## Having a separate function for initializing the schema
 
 If you have a lot of migrations, it can be a pain to run all them, as example,
